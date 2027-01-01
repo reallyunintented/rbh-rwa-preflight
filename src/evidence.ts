@@ -16,22 +16,36 @@ export interface EvidenceItem {
 }
 
 export interface EvidenceSource {
-  rpc(method: string, params: unknown[]): Promise<EvidenceItem>;
-  http(url: string, init?: { method?: string; headers?: Record<string, string> }): Promise<EvidenceItem>;
+  /** Pass 'offchain-captured' for answers that change over time, such as "what is the latest block". */
+  rpc(method: string, params: unknown[], cls?: EvidenceClass): Promise<EvidenceItem>;
+  /** `reduce` keeps only the relevant part of a large answer. */
+  http(url: string, reduce?: (json: any) => unknown): Promise<EvidenceItem>;
   items(): EvidenceItem[];
+}
+
+const TIMEOUT_MS = 15_000;
+
+/** One JSON-RPC call. Waits and retries when the node says it is being asked too fast. */
+export async function rpcFetch(url: string, method: string, params: unknown[]): Promise<any> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const json: any = await res.json();
+    if (json.error?.code !== 429 || attempt === 4) return json;
+    await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+  }
 }
 
 export class LiveSource implements EvidenceSource {
   private collected: EvidenceItem[] = [];
   private rpcUrl: string;
   constructor(rpcUrl: string) { this.rpcUrl = rpcUrl; }
-  async rpc(method: string, params: unknown[]): Promise<EvidenceItem> {
-    const req = { method, params };
-    const item: EvidenceItem = { id: '', source: 'rpc', class: 'onchain-reverifiable', request: req };
-    item.id = hashValue({ source: 'rpc', method, params });
+  async rpc(method: string, params: unknown[], cls: EvidenceClass = 'onchain-reverifiable'): Promise<EvidenceItem> {
+    const item: EvidenceItem = { id: hashValue({ source: 'rpc', method, params }), source: 'rpc', class: cls, request: { method, params } };
     try {
-      const res = await fetch(this.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-      const json = await res.json();
+      const json = await rpcFetch(this.rpcUrl, method, params);
       item.response = json.result ?? null;
       if (json.error) item.error = { code: json.error.code, message: redactText(String(json.error.message ?? '')) };
     } catch (e: any) {
@@ -40,20 +54,17 @@ export class LiveSource implements EvidenceSource {
     this.collected.push(item);
     return item;
   }
-  async http(url: string, init?: { method?: string; headers?: Record<string, string> }): Promise<EvidenceItem> {
-    const host = new URL(url).host;
-    const method = init?.method ?? 'GET';
-    const item: EvidenceItem = { id: '', source: 'http', class: 'offchain-captured', request: { host, method } };
-    item.id = hashValue({ source: 'http', url, method });
-    const fetchedAtUnix = Math.floor(Date.now() / 1000);
+  async http(url: string, reduce: (json: any) => unknown = (j) => j): Promise<EvidenceItem> {
+    const { host, pathname } = new URL(url);
+    const item: EvidenceItem = { id: hashValue({ source: 'http', url }), source: 'http', class: 'offchain-captured', request: { host, path: pathname } };
+    item.capture = { fetchedAtUnix: Math.floor(Date.now() / 1000) };
     try {
-      const res = await fetch(url, init as any);
-      const json = await res.json().catch(() => null);
-      item.response = json;
-      item.capture = { fetchedAtUnix, headers: { 'content-type': res.headers.get('content-type') ?? '', 'cache-control': res.headers.get('cache-control') ?? '', 'age': res.headers.get('age') ?? '', 'date': res.headers.get('date') ?? '' } };
+      const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      item.response = reduce(await res.json()) ?? null;
+      item.capture.headers = Object.fromEntries(['cache-control', 'age', 'date'].map((h) => [h, res.headers.get(h) ?? '']));
     } catch (e: any) {
       item.error = { message: redactText(String(e?.message ?? e)) };
-      item.capture = { fetchedAtUnix };
     }
     this.collected.push(item);
     return item;
@@ -74,10 +85,8 @@ export class ReplaySource implements EvidenceSource {
     if (!item) throw new Error('EVIDENCE_INCOMPLETE');
     return item;
   }
-  async http(url: string, init?: { method?: string; headers?: Record<string, string> }): Promise<EvidenceItem> {
-    const method = init?.method ?? 'GET';
-    const id = hashValue({ source: 'http', url, method });
-    const item = this.map.get(id);
+  async http(url: string): Promise<EvidenceItem> {
+    const item = this.map.get(hashValue({ source: 'http', url }));
     if (!item) throw new Error('EVIDENCE_INCOMPLETE');
     return item;
   }

@@ -1,3 +1,5 @@
+import { hashValue } from './hash';
+
 const TIGHTER: Record<string, (a: any, b: any) => boolean> = {
   maxSlippageBps: (a, b) => b <= a,
   maxOracleDeviationBps: (a, b) => b <= a,
@@ -11,6 +13,9 @@ const TIGHTER: Record<string, (a: any, b: any) => boolean> = {
   corporateActionLookbackSec: (a, b) => b >= a,
   requireIssuerSignals: (a, b) => (!a && b) || a === b,
   pinBlockTag: (a, b) => (['latest', 'safe', 'finalized'].indexOf(b) >= ['latest', 'safe', 'finalized'].indexOf(a)),
+  offSessionMaxDeviationBps: (a, b) => b <= a,
+  sequencerMaxGapSec: (a, b) => b <= a,
+  sequencerMaxHeadLagSec: (a, b) => b <= a,
   sequencerAssurance: (a, b) => (a === 'degraded' && b === 'strict') || a === b,
 };
 
@@ -21,24 +26,35 @@ export function validateTightening(base: any, requested: any): { ok: boolean; lo
       if (!TIGHTER[field](base[field], requested[field])) loosened.push(field);
     }
   }
-  // subset checks for arrays
-  for (const field of ['allowTokens', 'allowedPools', 'allowedHooks']) {
-    if (Array.isArray(requested[field]) && Array.isArray(base[field])) {
-      if (!requested[field].every((x: any) => base[field].includes(x))) loosened.push(field);
-    }
+  // Lists may only shrink. No list means "no extra limit", except for hooks, where it means "none allowed".
+  const subset = (wanted: string[], allowed: string[]) => wanted.every((x) => allowed.some((y) => x.toLowerCase() === y.toLowerCase()));
+  for (const field of ['allowTokens', 'allowedPools']) {
+    if (requested[field] !== undefined && base[field] !== undefined && !subset(requested[field], base[field])) loosened.push(field);
   }
-  if (requested.allowedRecipients && base.allowedRecipients) {
-    if (base.allowedRecipients !== 'self' && requested.allowedRecipients === 'self') {
-      // tightening, ok
-    } else if (Array.isArray(base.allowedRecipients) && Array.isArray(requested.allowedRecipients)) {
-      if (!requested.allowedRecipients.every((x: any) => base.allowedRecipients.includes(x))) loosened.push('allowedRecipients');
-    } else if (base.allowedRecipients === 'self' && requested.allowedRecipients !== 'self') {
-      loosened.push('allowedRecipients');
-    }
-  }
+  if (requested.allowedHooks !== undefined && !subset(requested.allowedHooks, base.allowedHooks ?? [])) loosened.push('allowedHooks');
+  const want = requested.allowedRecipients;
+  const have = base.allowedRecipients;
+  // 'self' depends on the sender, so it cannot be compared with a list of addresses.
+  if (want !== undefined && have !== undefined && want !== have && !(Array.isArray(want) && Array.isArray(have) && subset(want, have))) loosened.push('allowedRecipients');
   if (requested.offSessionPolicy && base.offSessionPolicy) {
     const order = ['allow_wider', 'warn', 'defer'];
     if (order.indexOf(requested.offSessionPolicy) < order.indexOf(base.offSessionPolicy)) loosened.push('offSessionPolicy');
   }
   return { ok: loosened.length === 0, loosened };
+}
+
+
+/**
+ * The policy to use when the operator set one. A request may only add or tighten limits.
+ * Anything it leaves out comes from the operator, so a request cannot drop a limit.
+ */
+export function applyOperatorPolicy(operatorPolicy: any, operatorPolicyHash: string, requested?: any) {
+  const extra = requested ?? {};
+  const { ok, loosened } = validateTightening(operatorPolicy, extra);
+  if (!ok) throw new Error(`POLICY_LOOSENED: ${loosened.join(', ')}`);
+  return {
+    policy: { ...operatorPolicy, ...extra },
+    operatorPolicy,
+    policyProvenance: { source: 'operator-file', operatorPolicyHash, overrides: Object.keys(extra).filter((k) => hashValue(extra[k]) !== hashValue(operatorPolicy[k] ?? null)) },
+  };
 }

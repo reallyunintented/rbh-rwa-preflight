@@ -1,35 +1,38 @@
-import { createHash } from 'node:crypto';
-import { canonicalize } from './canonical';
+import { hashValue } from './hash';
+import { validateTightening } from './policy-tighten';
 import { verifyHashes } from './receipt';
-import { ReplaySource } from './evidence';
+import { ReplaySource, rpcFetch } from './evidence';
 import { assess } from './assess';
 
 export interface VerifyResult { level: number; result: 'PASS' | 'FAIL' | 'SKIPPED' | 'NOT_APPLICABLE'; checked?: number; of?: number; }
 export function verifyL1(receipt: any): VerifyResult {
-  return { level: 1, result: verifyHashes(receipt) ? 'PASS' : 'FAIL' };
+  try {
+    return { level: 1, result: verifyHashes(receipt) ? 'PASS' : 'FAIL' };
+  } catch {
+    return { level: 1, result: 'FAIL' }; // not a receipt
+  }
 }
 export async function verifyL2(receipt: any): Promise<VerifyResult> {
   if (!receipt?.inputs || !receipt?.evidence || !receipt?.assessment) return { level: 2, result: 'FAIL' };
-  // Provenance (tests-first fix-forward): when the receipt records an operator
-  // policy hash, it must match the policy actually used for the assessment.
-  // Present-but-broken inputs fail closed; no run label confusion (level stays 2).
+  // When an operator set the limits, the receipt carries that policy. Its hash must match, and the policy
+  // actually used may only be stricter. Broken inputs fail closed.
   try {
-    const pp = receipt?.assessment?.policyProvenance;
+    const pp = receipt.assessment.policyProvenance;
     if (pp?.operatorPolicyHash) {
-      const computed = createHash('sha256').update(canonicalize(receipt?.inputs?.policy ?? null)).digest('hex');
-      if (computed !== pp.operatorPolicyHash) return { level: 2, result: 'FAIL' };
+      const base = receipt.inputs.operatorPolicy ?? receipt.inputs.policy ?? null;
+      if (hashValue(base) !== pp.operatorPolicyHash) return { level: 2, result: 'FAIL' };
+      if (!validateTightening(base, receipt.inputs.policy).ok) return { level: 2, result: 'FAIL' };
     }
   } catch {
     return { level: 2, result: 'FAIL' };
   }
   try {
     const src = new ReplaySource(receipt.evidence as any[]);
-    const rebuilt = await assess({ source: src as any, action: receipt.inputs.action, policy: receipt.inputs.policy });
+    const rebuilt = await assess({ source: src as any, action: receipt.inputs.action, policy: receipt.inputs.policy, registrySlice: receipt.inputs.registrySlice });
     const a = receipt.assessment;
     const b = (rebuilt as any).assessment;
-    if (a?.verdict !== b?.verdict) return { level: 2, result: 'FAIL' };
-    if (JSON.stringify(a?.reasons ?? []) !== JSON.stringify(b?.reasons ?? [])) return { level: 2, result: 'FAIL' };
-    if (JSON.stringify(a?.gates ?? []) !== JSON.stringify(b?.gates ?? [])) return { level: 2, result: 'FAIL' };
+    const derived = (x: any) => hashValue({ ...x, hashes: undefined, policyProvenance: undefined });
+    if (derived(a) !== derived(b)) return { level: 2, result: 'FAIL' };
     if (!verifyHashes(receipt)) return { level: 2, result: 'FAIL' };
     return { level: 2, result: 'PASS' };
   } catch {
@@ -48,11 +51,11 @@ export async function verifyL3(receipt: any, rpcProvided: boolean, rpcUrl?: stri
   let checked = 0;
   for (const it of items) {
     try {
-      const res = await fetch(rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: (it.request as any)?.method, params: (it.request as any)?.params }) });
-      const json = await res.json();
+      const { method, params } = it.request;
+      const json = await rpcFetch(rpcUrl, method, params);
       if (json?.error) return { level: 3, result: 'FAIL', checked, of: items.length };
       if (json?.result === undefined || json?.result === null) return { level: 3, result: 'FAIL', checked, of: items.length };
-      if (JSON.stringify(json.result) !== JSON.stringify(it.response)) return { level: 3, result: 'FAIL', checked, of: items.length };
+      if (hashValue(json.result) !== hashValue(it.response)) return { level: 3, result: 'FAIL', checked, of: items.length };
       checked++;
     } catch {
       // Network/RPC exceptions mid-verification are failures, not skips.

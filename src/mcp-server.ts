@@ -1,37 +1,33 @@
-import { assess } from './assess';
+// MCP server over stdio: one JSON-RPC message per line.
+//   RHC_RPC_URL=... tsx src/mcp-server.ts [--policy-env NAME]
+// The operator sets the node and the limits here, at start. An agent's request cannot change or skip either.
+import { createInterface } from 'node:readline';
+import { handleMessage, type McpConfig } from './mcp';
 import { loadOperatorPolicy } from './policy-loader';
-import { validateTightening } from './policy-tighten';
-import { buildMeterSnapshot } from './meter';
-import { verify } from './verify';
-import { MCP_TOOLS } from './mcp';
 import { redactText } from './redact';
+import { PolicySchema } from './schemas';
 
-process.stdin.setEncoding('utf8');
-let buf = '';
-process.stdin.on('data', (c) => { buf += c; });
-process.stdin.on('end', async () => {
+const cfg: McpConfig = { rpcUrl: process.env.RHC_RPC_URL };
+const i = process.argv.indexOf('--policy-env');
+if (i !== -1) {
   try {
-    const req = JSON.parse(buf);
-    if (req.method === 'tools/list') {
-      process.stdout.write(JSON.stringify({ tools: MCP_TOOLS }) + '\n');
-    } else if (req.method === 'preflight_assess') {
-      let policyProvenance: any;
-      if (req.params?.policyEnv) {
-        const { hash } = loadOperatorPolicy(req.params.policyEnv);
-        policyProvenance = { source: 'operator-file', operatorPolicyHash: hash, overrides: [] };
-      }
-      const r = await assess({ ...req.params, policyProvenance });
-      process.stdout.write(JSON.stringify(r) + '\n');
-    } else if (req.method === 'meter_snapshot') {
-      const snap = buildMeterSnapshot({ request: { asset: req.params?.asset ?? 'AAPL', side: req.params?.side ?? 'buy', sizeQuote: req.params?.size ?? '100' }, chain: { chainId: 4663, blockNumber: '1', blockHash: '0x0', blockTimestamp: 1 }, feedPriceWad: 100n * 10n ** 18n, uiMultiplier: 10n ** 18n, midPriceWad: 101n * 10n ** 18n, effectivePriceWad: 102n * 10n ** 18n });
-      process.stdout.write(JSON.stringify(snap) + '\n');
-    } else if (req.method === 'preflight_verify') {
-      const r = await verify(req.params.receipt, req.params.levels ?? [1, 2]);
-      process.stdout.write(JSON.stringify(r) + '\n');
-    } else {
-      process.stdout.write(JSON.stringify({ error: 'unknown method' }) + '\n');
-    }
+    cfg.operator = loadOperatorPolicy(process.argv[i + 1] ?? '');
+    PolicySchema.parse(cfg.operator.policy);
   } catch (e: any) {
-    process.stdout.write(JSON.stringify({ error: redactText(String(e?.message ?? e)) }) + '\n');
+    // Running without the operator's limits would be worse than not running.
+    console.error(`operator policy not usable: ${redactText(String(e?.message ?? e))}`);
+    process.exit(1);
   }
+}
+
+const send = (m: object | null) => { if (m) process.stdout.write(JSON.stringify(m) + '\n'); };
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+  }
+  send(await handleMessage(msg, cfg));
 });

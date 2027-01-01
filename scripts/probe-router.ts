@@ -6,7 +6,7 @@
 // argument here precisely so it is never hand-typed inside src/ without provenance.
 //   pnpm tsx scripts/probe-router.ts <addressFromCHAIN_FACTS-O9>
 // Later runs reuse the recorded probe (arg optional).
-import { keccak256, toHex } from 'viem';
+import { codehash } from '../src/codehash';
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 
 const RPC = process.env.RHC_RPC_URL;
@@ -35,7 +35,7 @@ async function main() {
     address,
     method: 'eth_getCode',
     blockNumber,
-    codehash: bytecode && bytecode !== '0x' ? (keccak256(toHex(bytecode as `0x${string}`)) as string) : null,
+    codehash: codehash(bytecode),
     bytecodeLength: bytecode.length,
     capturedAt: new Date().toISOString(),
   };

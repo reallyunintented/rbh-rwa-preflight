@@ -1,16 +1,29 @@
-import { decodeFunctionData, decodeAbiParameters } from 'viem';
+import { decodeAbiParameters, decodeFunctionData, encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters, zeroAddress } from 'viem';
 import type { Address, Hex } from '../types.js';
 
 export const DECODER_ID = 'universal-router-v4-exact-in-single';
-export const V4_SWAP_COMMAND = 0x10;
-// Sourced from docs/probes/router-codehash-probe.json (eth_getCode at pinned block,
-// captured 2026-10-24); address recorded in docs/CHAIN_FACTS.md fact O9.
+// Address: docs/CHAIN_FACTS.md fact O9. Codehash: docs/probes/router-codehash-probe.json.
 export const UNIVERSAL_ROUTER_ADDRESS = '0x8876789976dEcBfCbBbe364623C63652db8C0904' as const;
-export const UNIVERSAL_ROUTER_CODEHASH = '0x81a21b06c8abfca60ce9c06385384685722d9644e833031ee276711b82beea84' as const;
+export const UNIVERSAL_ROUTER_CODEHASH = '0x2ce6aaaf9f4151f5e1cbf774668772f17f532ae11b15e9284fd0a072a8b0fbde' as const;
+
+const V4_SWAP_COMMAND = '0x10';
+// SWAP_EXACT_IN_SINGLE, SETTLE_ALL, TAKE_ALL: the sender pays and the sender receives.
+const ACTIONS = '0x060c0f';
+
+const EXECUTE = parseAbi(['function execute(bytes commands, bytes[] inputs, uint256 deadline)']);
+const V4_INPUT = parseAbiParameters('bytes actions, bytes[] params');
+// IV4Router.ExactInputSingleParams, Uniswap/v4-periphery src/interfaces/IV4Router.sol.
+const SWAP = parseAbiParameters([
+  'Swap swap',
+  'struct Swap { PoolKey poolKey; bool zeroForOne; uint128 amountIn; uint128 amountOutMinimum; uint256 minHopPriceX36; bytes hookData; }',
+  'struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }',
+]);
+const CURRENCY_AMOUNT = parseAbiParameters('address currency, uint256 amount');
 
 export interface PoolKey {
   currency0: Address;
   currency1: Address;
+  /** Pips: 1_000_000 = 100%. 0x800000 marks a dynamic fee. */
   fee: number;
   tickSpacing: number;
   hooks: Address;
@@ -20,136 +33,82 @@ export interface DecodedUniversalRouterV4 {
   decoderId: string;
   routerCodehash: Hex;
   poolKey: PoolKey;
-  zeroForOne: boolean;
+  tokenIn: Address;
+  tokenOut: Address;
   amountIn: bigint;
   minAmountOut: bigint;
-  recipient: Address | null;
-  deadline: number;
-  commands: number[];
+  recipient: Address;
+  /** Unix time. */
+  deadline: bigint;
 }
 
 export type DecodeResult =
   | { ok: true; decoded: DecodedUniversalRouterV4 }
   | { ok: false; reason: 'CODEHASH_UNKNOWN' | 'TX_FORMAT_UNSUPPORTED' };
 
+const UNSUPPORTED = { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' } as const;
+
+/**
+ * Supports one shape: a single-pool exact-input swap, paid by and delivered to the sender.
+ * Every level must re-encode to the same bytes. The router reads calldata by its own rules, so an unusual
+ * encoding could mean something else there than it does here.
+ */
 export function decodeUniversalRouterV4(input: {
   to: Address;
   data: Hex;
+  value: string;
   account: Address;
   routerAddress: Address;
-  routerCodehash: Hex;
-  supportedCodehashes: Hex[];
+  routerCodehash: Hex | null;
+  supportedCodehashes: readonly Hex[];
 }): DecodeResult {
   if (input.to.toLowerCase() !== input.routerAddress.toLowerCase()) return { ok: false, reason: 'CODEHASH_UNKNOWN' };
-  if (!input.supportedCodehashes.map((x) => x.toLowerCase()).includes(input.routerCodehash.toLowerCase())) {
-    return { ok: false, reason: 'CODEHASH_UNKNOWN' };
-  }
-
-  let commands: Hex = '0x';
-  let inputs: Hex[] = [];
-  let deadline = 0;
-
-  const executeAbi3 = [
-    {
-      type: 'function', name: 'execute',
-      inputs: [
-        { name: 'commands', type: 'bytes' },
-        { name: 'inputs', type: 'bytes[]' },
-        { name: 'deadline', type: 'uint256' },
-      ],
-      outputs: [],
-    },
-  ] as const;
-  const executeAbi2 = [
-    {
-      type: 'function', name: 'execute',
-      inputs: [
-        { name: 'commands', type: 'bytes' },
-        { name: 'inputs', type: 'bytes[]' },
-      ],
-      outputs: [],
-    },
-  ] as const;
+  if (!input.routerCodehash || !input.supportedCodehashes.includes(input.routerCodehash)) return { ok: false, reason: 'CODEHASH_UNKNOWN' };
 
   try {
-    const r = decodeFunctionData({ abi: executeAbi3, data: input.data });
-    commands = r.args![0] as Hex;
-    inputs = r.args![1] as Hex[];
-    deadline = Number(r.args![2] as bigint);
+    const { args } = decodeFunctionData({ abi: EXECUTE, data: input.data });
+    const [commands, inputs, deadline] = args;
+    if (commands !== V4_SWAP_COMMAND || inputs.length !== 1) return UNSUPPORTED;
+    if (encodeFunctionData({ abi: EXECUTE, args }) !== input.data.toLowerCase()) return UNSUPPORTED;
+
+    const v4 = decodeAbiParameters(V4_INPUT, inputs[0]);
+    const [actions, params] = v4;
+    if (actions !== ACTIONS || params.length !== 3) return UNSUPPORTED;
+    if (encodeAbiParameters(V4_INPUT, v4) !== inputs[0]) return UNSUPPORTED;
+
+    const swapArgs = decodeAbiParameters(SWAP, params[0]);
+    const settle = decodeAbiParameters(CURRENCY_AMOUNT, params[1]);
+    const take = decodeAbiParameters(CURRENCY_AMOUNT, params[2]);
+    if (encodeAbiParameters(SWAP, swapArgs) !== params[0]) return UNSUPPORTED;
+    if (encodeAbiParameters(CURRENCY_AMOUNT, settle) !== params[1]) return UNSUPPORTED;
+    if (encodeAbiParameters(CURRENCY_AMOUNT, take) !== params[2]) return UNSUPPORTED;
+
+    const [swap] = swapArgs;
+    const { poolKey } = swap;
+    const [tokenIn, tokenOut] = swap.zeroForOne
+      ? [poolKey.currency0, poolKey.currency1]
+      : [poolKey.currency1, poolKey.currency0];
+    // Paying or collecting another currency than the swap's, or amount 0 ("use whatever the router holds").
+    if (settle[0] !== tokenIn || take[0] !== tokenOut || swap.amountIn === 0n) return UNSUPPORTED;
+    // ETH sent along with a token swap stays in the router, where anyone can take it.
+    if (BigInt(input.value) !== (tokenIn === zeroAddress ? swap.amountIn : 0n)) return UNSUPPORTED;
+
+    return {
+      ok: true,
+      decoded: {
+        decoderId: DECODER_ID,
+        routerCodehash: input.routerCodehash,
+        poolKey,
+        tokenIn,
+        tokenOut,
+        amountIn: swap.amountIn,
+        // The router enforces both minimums, so the higher one counts.
+        minAmountOut: swap.amountOutMinimum > take[1] ? swap.amountOutMinimum : take[1],
+        recipient: input.account,
+        deadline,
+      },
+    };
   } catch {
-    try {
-      const r = decodeFunctionData({ abi: executeAbi2, data: input.data });
-      commands = r.args![0] as Hex;
-      inputs = r.args![1] as Hex[];
-      deadline = 0;
-    } catch {
-      return { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' };
-    }
+    return UNSUPPORTED;
   }
-
-  const commandBytes = (commands.slice(2).match(/.{2}/g) ?? []).map((b) => parseInt(b, 16));
-  if (commandBytes.length === 0 || commandBytes.length !== inputs.length) {
-    return { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' };
-  }
-  if (commandBytes.some((c) => c !== V4_SWAP_COMMAND)) {
-    return { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' };
-  }
-  if (commandBytes.length !== 1) {
-    return { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' };
-  }
-
-  let decodedParams: any;
-  try {
-    const res = decodeAbiParameters(
-      [
-        {
-          type: 'tuple',
-          components: [
-            {
-              name: 'poolKey',
-              type: 'tuple',
-              components: [
-                { name: 'currency0', type: 'address' },
-                { name: 'currency1', type: 'address' },
-                { name: 'fee', type: 'uint24' },
-                { name: 'tickSpacing', type: 'int24' },
-                { name: 'hooks', type: 'address' },
-              ],
-            },
-            { name: 'zeroForOne', type: 'bool' },
-            { name: 'amountIn', type: 'uint128' },
-            { name: 'amountOutMinimum', type: 'uint128' },
-            { name: 'hookData', type: 'bytes' },
-          ],
-        },
-      ],
-      inputs[0],
-    );
-    decodedParams = res[0];
-  } catch {
-    return { ok: false, reason: 'TX_FORMAT_UNSUPPORTED' };
-  }
-
-  const poolKey: PoolKey = {
-    currency0: decodedParams.poolKey.currency0 as Address,
-    currency1: decodedParams.poolKey.currency1 as Address,
-    fee: Number(decodedParams.poolKey.fee),
-    tickSpacing: Number(decodedParams.poolKey.tickSpacing),
-    hooks: decodedParams.poolKey.hooks as Address,
-  };
-
-  return {
-    ok: true,
-    decoded: {
-      decoderId: DECODER_ID,
-      routerCodehash: input.routerCodehash,
-      poolKey,
-      zeroForOne: Boolean(decodedParams.zeroForOne),
-      amountIn: BigInt(decodedParams.amountIn),
-      minAmountOut: BigInt(decodedParams.amountOutMinimum),
-      recipient: null,
-      deadline,
-      commands: commandBytes,
-    },
-  };
 }

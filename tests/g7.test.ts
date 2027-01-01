@@ -7,9 +7,9 @@ describe('G7 decode gate', () => {
     expect(r.status).toBe('UNKNOWN');
     expect(r.reasons).toEqual(['CODEHASH_UNKNOWN']);
   });
-  it('unsupported format -> FAIL_HARD', () => {
+  it('unsupported format -> UNKNOWN (SPEC section 8: not understood is not the same as bad)', () => {
     const r = g7Decode({ decoderOk: false, decoderReason: 'TX_FORMAT_UNSUPPORTED' });
-    expect(r.status).toBe('FAIL_HARD');
+    expect(r.status).toBe('UNKNOWN');
   });
   it('ok decode -> PASS', () => {
     expect(g7Decode({ decoderOk: true }).status).toBe('PASS');

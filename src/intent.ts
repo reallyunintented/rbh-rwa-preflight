@@ -5,6 +5,7 @@ export interface DecodedForIntent {
   tokenIn: string;
   tokenOut: string;
   recipient: string | null;
+  amountIn?: bigint;
   minAmountOut: bigint | undefined;
   deadline: bigint | number | undefined;
 }
@@ -35,6 +36,8 @@ export function intentDecodeMismatch(
 
   if (intent.tokenIn !== undefined && norm(intent.tokenIn) !== norm(decoded.tokenIn)) return true;
   if (intent.tokenOut !== undefined && norm(intent.tokenOut) !== norm(decoded.tokenOut)) return true;
+
+  if (intent.amountIn !== undefined && asBig(intent.amountIn) !== decoded.amountIn) return true;
 
   if (intent.minAmountOut !== undefined) {
     const declared = asBig(intent.minAmountOut);

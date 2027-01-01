@@ -52,6 +52,6 @@ export interface ExecutionAssessment {
 
 export interface Receipt {
   assessment: ExecutionAssessment;
-  inputs: { action: ProposedAction; policy: Policy; registrySlice: unknown; calendarSlice: unknown; decoders: unknown[]; libraryVersion: string; schemaVersions: Record<string, string> };
+  inputs: { action: ProposedAction; policy: Policy; operatorPolicy?: unknown; registrySlice: unknown; calendarSlice: unknown; decoders: unknown[]; libraryVersion: string; schemaVersions: Record<string, string> };
   evidence: unknown[];
 }

@@ -1,7 +1,7 @@
 {
   "name": "rwa-preflight",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "test": "vitest run",
@@ -9,6 +9,7 @@
     "build": "tsc --noEmit",
     "probe:rpc": "tsx scripts/probe-rpc.ts",
     "build:registry": "tsx scripts/build-registry.ts",
+    "mcp": "tsx src/mcp-server.ts",
     "secret-scan": "tsx scripts/secret-scan.ts"
   },
   "devDependencies": {
