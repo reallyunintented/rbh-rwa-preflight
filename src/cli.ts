@@ -3,6 +3,7 @@ import { verify } from './verify';
 import { assess } from './assess';
 import { loadOperatorPolicy } from './policy-loader';
 import { applyOperatorPolicy } from './policy-tighten';
+import { DEFAULT_POLICY } from './default-policy';
 import { redactText } from './redact';
 
 (async () => {
@@ -22,7 +23,7 @@ import { redactText } from './redact';
     const rpcUrl = process.env.RHC_RPC_URL;
     if (!rpcUrl) { console.log(JSON.stringify({ error: 'RHC_RPC_URL missing' })); process.exit(1); }
     const envIndex = args.indexOf('--policy-env');
-    let limits: any = { policy: input.policy };
+    let limits: any = { policy: { ...DEFAULT_POLICY, ...input.policy } };
     if (envIndex !== -1) {
       const { policy, hash } = loadOperatorPolicy(args[envIndex + 1]);
       limits = applyOperatorPolicy(policy, hash, input.policy);

@@ -34,3 +34,14 @@ Decision: Enable experimental degraded-mode PASS with conservative thresholds; o
 
 ## Q-08 npm audit (2026-10-24)
 Result: 15 vulnerabilities (1 low, 9 moderate, 2 high, 3 critical) in dev dependencies only (vitest/vite chain, GHSA-9jrq-w75r-8gcw). Production deps (viem 2.57.7, zod 4.6.7) clean. No production impact; dev-only. Decision: defer vitest upgrade until a compatible patched release; track upstream.
+
+## v0.5.0 choices (2027-01-01)
+- Scope: any pair of registry assets with at least one Stock Token, not only USDG pairs. Most recorded stock swaps were stock to stock.
+- No `allowTokens` means "registry tokens only", as SPEC section 7 marks it optional. Before, it blocked everything.
+- Calldata must re-encode to the same bytes. 7 of 45 otherwise supported recorded swaps fail this and are UNKNOWN.
+- A result far better than the oracle price is refused like a bad one.
+- MCP is written by hand (about 50 lines of protocol) to avoid a new dependency.
+
+Open, for the owner:
+- Sequencer status: `READY` needs a source for it or an explicit decision to accept less (A3b).
+- SwapRouter02 decoder: unused, and its layout and codehash have not been checked against real transactions. Fix or delete.

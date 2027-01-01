@@ -1,10 +1,13 @@
 # STATUS.md
 
-Milestone: M8/M9 + A1/A2/A3a + Track C MM1-MM3 complete; v0.4.0 audit-remediation; READY-path inputs live through G7/G8, verdicts cap below READY by honest scaffolds
-Last green commit: HEAD (56 files / 143 tests; lint + build + secret scan clean; final cf8a3dc/a204123 audit)
-Open questions: sequencer uptime feed absent for 4663; A3b degraded PASS pending human decision; M6 outreach pending; UR decoder layout vs real calldata (O9).
-Decisions: D1-D7 accepted; scope expansion authorized. External commit a63c38a audited + fixed-forward.
-Next 3 actions: verify/close cf8a3dc debts (see docs/VERIFICATION-HANDOFF.md section 3, Attempt 3) -> docs sync with cf8a3dc truth -> UR decoder live-fixture validation (O9).
+Milestone: v0.5.0, real swaps assessed with real data. Best verdict is HUMAN_REVIEW (no sequencer feed on this chain).
+Tests: 58 files / 193 tests; lint, type check and secret scan clean.
+Open questions: see "Open, for the owner" in docs/DECISIONS.md.
+Note: docs/REMAINING-PLAN.md, docs/OPEN-ITEMS.md and fixtures/live-*.json describe the version before this one.
+
+## 2027-01-01: real swaps
+- Live check: 4 of 5 recent stock swaps, assessed as of the block before each, passed every check except G2, and their receipts passed L1, L2 and L3. The fifth was too old for the public node.
+- A real Claude session used the MCP server and could not loosen the operator policy.
 
 ## 2026-10-24: a204123 verified; full coherence pass across standing docs
 - External commit a204123 ("verification follow-up") audited claim-by-claim and

@@ -6,7 +6,11 @@ import { assess } from './assess';
 
 export interface VerifyResult { level: number; result: 'PASS' | 'FAIL' | 'SKIPPED' | 'NOT_APPLICABLE'; checked?: number; of?: number; }
 export function verifyL1(receipt: any): VerifyResult {
-  return { level: 1, result: verifyHashes(receipt) ? 'PASS' : 'FAIL' };
+  try {
+    return { level: 1, result: verifyHashes(receipt) ? 'PASS' : 'FAIL' };
+  } catch {
+    return { level: 1, result: 'FAIL' }; // not a receipt
+  }
 }
 export async function verifyL2(receipt: any): Promise<VerifyResult> {
   if (!receipt?.inputs || !receipt?.evidence || !receipt?.assessment) return { level: 2, result: 'FAIL' };

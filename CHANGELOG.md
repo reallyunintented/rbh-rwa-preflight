@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0 (2027-01-01)
+- Decoder reads the calldata the router really uses. Tested on 54 recorded transactions.
+- Registry, prices, splits, issuer signals, valuation and execution quality use real data. Missing data is UNKNOWN, not a made-up failure.
+- Simulation no longer rejects swaps to the sender's own wallet, and names missing approvals or balance.
+- Pool fees are compared in pips and deadlines as dates. Pools with hooks are refused unless listed. Misspelled policy fields are errors.
+- Operator limits apply to the assessment itself and can only be tightened.
+- Standard MCP server. `meter_snapshot` removed from it: it returned invented prices.
+- Router codehash matches EXTCODEHASH. L3 works after the block has moved on. L2 compares the whole assessment.
+- Receipt schema v0.4, registry schema v0.2. Older receipts do not verify with this version.
+
 ## v0.4.0 (2026-10-24)
 - Audit remediation hardening (see docs/AUDIT-2026-10-24.md): fail-closed verdict
   normalization (F-01), READY invariant enforce path in assess (F-02), G7 gate + decoded
