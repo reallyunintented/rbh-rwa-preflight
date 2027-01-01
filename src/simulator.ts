@@ -1,4 +1,5 @@
-import { encodeFunctionData } from 'viem';
+import { encodeFunctionData, parseAbi } from 'viem';
+import type { Address, Hex } from './types.js';
 
 export interface SimulationResult {
   available: boolean;
@@ -6,6 +7,9 @@ export interface SimulationResult {
   unexpectedBalance: boolean;
   unexpectedAllowance: boolean;
   prerequisiteMissing: boolean;
+  /** What the account really paid and the recipient really received. Only set when available. */
+  spent?: bigint;
+  received?: bigint;
 }
 
 export const UNAVAILABLE_SIMULATION: SimulationResult = {
@@ -24,147 +28,94 @@ export interface DecodedSwapEffects {
   minAmountOut: bigint;
 }
 
-interface SimRpcSource {
+export interface SimRpcSource {
   rpc(m: string, p: unknown[]): Promise<{ response?: unknown; error?: { message: string } }>;
 }
 
-// ERC-20 read selectors. Source: EIP-20 token standard (https://eips.ethereum.org/EIPS/eip-20),
-// recorded in docs/CHAIN_FACTS.md (F1) as the interface Stock Tokens implement.
-const ERC20_ABI = [
-  { type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }], outputs: [{ type: 'uint256' }] },
-  { type: 'function', name: 'allowance', stateMutability: 'view', inputs: [{ name: 'owner', type: 'address' }, { name: 'spender', type: 'address' }], outputs: [{ type: 'uint256' }] },
-] as const;
+export interface SimCall { status?: string; returnData?: string; error?: unknown }
 
-// A uint256 read must be a full 32-byte word ('0x' + 64 hex). This rejects short
-// values like call status '0x1' so a status can never be confused with a balance.
-function parseWord(v: unknown): bigint | null {
-  if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(v)) return null;
-  return BigInt(v);
+// Canonical Permit2 deployment, docs/CHAIN_FACTS.md fact O9. The router pulls tokens through it.
+export const PERMIT2_ADDRESS = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as const;
+
+const ERC20 = parseAbi([
+  'function balanceOf(address account) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+]);
+const PERMIT2 = parseAbi(['function allowance(address owner, address token, address spender) view returns (uint160 amount, uint48 expiration, uint48 nonce)']);
+
+/** Splits a successful call's return data into `count` full 32-byte words, or null. */
+export function words(call: SimCall | undefined, count = 1): bigint[] | null {
+  const d = call?.returnData;
+  if (call?.status !== '0x1' || typeof d !== 'string' || !new RegExp(`^0x[0-9a-fA-F]{${64 * count}}$`).test(d)) return null;
+  return Array.from({ length: count }, (_, i) => BigInt('0x' + d.slice(2 + 64 * i, 66 + 64 * i)));
 }
 
-// Tolerant parse of a simulated read call's uint256 output. Conservative: an
-// unparseable read returns null and the whole run degrades to UNAVAILABLE.
-function readResult(c: any): bigint | null {
-  for (const key of ['output', 'returnData', 'out', 'returnValue']) {
-    const v = parseWord(c?.[key]);
-    if (v !== null) return v;
-  }
-  return null;
+/** Runs blocks of calls one after another on top of `blockNumber`. Null when the node gives no usable answer. */
+export async function simulateBlocks(source: SimRpcSource, blocks: object[][], blockNumber: string): Promise<SimCall[][] | null> {
+  const item = await source.rpc('eth_simulateV1', [{ blockStateCalls: blocks.map((calls) => ({ calls })) }, blockNumber]);
+  if (item.error || !Array.isArray(item.response) || item.response.length !== blocks.length) return null;
+  const out = item.response.map((b: any) => b?.calls);
+  return out.every((calls, i) => Array.isArray(calls) && calls.length === blocks[i].length) ? out : null;
 }
 
-function blockCalls(blocks: any[], i: number): any[] {
-  const b = blocks[i];
-  if (Array.isArray(b?.calls)) return b.calls;
-  if (Array.isArray(b?.result?.calls)) return b.result.calls;
-  return [];
-}
-
-function isRevert(c: any): boolean {
-  return Boolean(c?.error || c?.status === '0x0' || c?.status === 0);
-}
-
-// eth_simulateV1 returns an array of simulated blocks, each with a calls array.
-// Providers vary: accept (a) the canonical blocks array, (b) an object whose
-// calls are the blocks (each element having its own calls), or (c) a single
-// block object whose calls are the call items themselves.
-function toBlocks(res: any): any[] {
-  if (Array.isArray(res)) return res;
-  if (Array.isArray(res?.calls) && res.calls.length > 0 && res.calls.every((c: any) => Array.isArray(c?.calls))) {
-    return res.calls;
-  }
-  if (Array.isArray(res?.calls)) return [res];
-  if (Array.isArray(res?.result?.calls) && res.result.calls.every((c: any) => Array.isArray(c?.calls))) return res.result.calls;
-  return [];
-}
-
-// Ordered state reads executed at two simulated states (before/after the swap
-// block): the M0-verified "sequential reads" pattern for eth_simulateV1.
-// Order is fixed: [bal(tokenIn, account), bal(tokenOut, account),
-// bal(tokenIn, recipient), bal(tokenOut, recipient), allowance(tokenIn)] — 5 reads.
-function readCallsFor(account: string, recipient: string, spender: string, tokenIn: string, tokenOut: string) {
-  const bal = (t: string, a: string) => ({ to: t, data: encodeFunctionData({ abi: ERC20_ABI, functionName: 'balanceOf', args: [a as `0x${string}`] }) });
-  const allowance = { to: tokenIn, data: encodeFunctionData({ abi: ERC20_ABI, functionName: 'allowance', args: [account as `0x${string}`, spender as `0x${string}`] }) };
-  return [
-    bal(tokenIn, account),
-    bal(tokenOut, account),
-    bal(tokenIn, recipient),
-    bal(tokenOut, recipient),
-    allowance,
-  ];
-}
+const reverted = (c: SimCall) => Boolean(c?.error) || c?.status === '0x0';
 
 export async function runSimulation(
   source: SimRpcSource,
   tx: { to: string; data: string; value: string },
-  opts: {
-    blockNumber: string;
-    account: string;
-    decoded: DecodedSwapEffects | null;
-  },
+  opts: { blockNumber: string; blockTimestamp?: number; account: string; decoded: DecodedSwapEffects | null },
 ): Promise<SimulationResult> {
-  try {
-    if (!opts.decoded) {
-      // No decoded tokens: an effects claim is impossible. Probe only for a hard
-      // revert (an honest verified fact); availability stays false otherwise.
-      const item = await source.rpc('eth_simulateV1', [
-        { blockStateCalls: [{ calls: [{ from: opts.account, to: tx.to, data: tx.data, value: tx.value }] }] },
-        opts.blockNumber,
-      ]);
-      if (item.error || !item.response) return { ...UNAVAILABLE_SIMULATION };
-      const blocks: any[] = toBlocks(item.response);
-      const reverted = blockCalls(blocks, 0).some(isRevert);
-      return { available: false, reverted, unexpectedBalance: false, unexpectedAllowance: false, prerequisiteMissing: false };
-    }
-
-    const dec = opts.decoded as DecodedSwapEffects;
-    const reads = readCallsFor(opts.account, dec.recipient, tx.to, dec.tokenIn, dec.tokenOut);
-    const plain = reads.map((r) => ({ to: r.to, data: r.data, value: '0x0' }));
-    const item = await source.rpc('eth_simulateV1', [
-      { blockStateCalls: [
-        { calls: plain },                                                        // pre state reads
-        { calls: [{ from: opts.account, to: tx.to, data: tx.data, value: tx.value }] }, // the swap
-        { calls: plain },                                                        // post state reads
-      ] },
-      opts.blockNumber,
-    ]);
-    if (item.error || !item.response) return { ...UNAVAILABLE_SIMULATION };
-    const blocks: any[] = toBlocks(item.response);
-
-    const preRaw = blockCalls(blocks, 0);
-    const postRaw = blockCalls(blocks, 2);
-    if (preRaw.length !== reads.length || postRaw.length !== reads.length) return { ...UNAVAILABLE_SIMULATION };
-    if (blockCalls(blocks, 1).some(isRevert) || preRaw.some(isRevert) || postRaw.some(isRevert)) {
-      return { available: false, reverted: true, unexpectedBalance: false, unexpectedAllowance: false, prerequisiteMissing: false };
-    }
-
-    const pre = preRaw.map(readResult);
-    const post = postRaw.map(readResult);
-    if (pre.some((x) => x === null) || post.some((x) => x === null)) return { ...UNAVAILABLE_SIMULATION };
-    const P = pre as bigint[];
-    const Q = post as bigint[];
-
-    const dInAccount = P[0] - Q[0];        // tokenIn outflow from the account
-    const dOutAccount = Q[1] - P[1];       // tokenOut to the account
-    const dInRecipient = P[2] - Q[2];      // tokenIn at the recipient
-    const dOutRecipient = Q[3] - P[3];     // tokenOut to the recipient
-    const dAllowance = Q[4] - P[4];        // allowance must not change during the swap
-
-    let unexpectedBalance = false;
-    // tokenIn outflow: strictly positive and never more than the decoded amount.
-    if (dInAccount <= 0n || dInAccount > dec.amountIn) unexpectedBalance = true;
-    // tokenOut inflow into the decoded recipient: at least the decoded minimum.
-    const inflow = dec.recipient.toLowerCase() === opts.account.toLowerCase() ? dOutAccount : dOutRecipient;
-    if (inflow < dec.minAmountOut) unexpectedBalance = true;
-    // No unexpected in-scope changes: nothing else moves.
-    if (dec.recipient.toLowerCase() !== opts.account.toLowerCase()) {
-      if (dOutAccount !== 0n || dInRecipient !== 0n) unexpectedBalance = true;
-    } else if (dOutRecipient !== 0n) {
-      unexpectedBalance = true;
-    }
-
-    const unexpectedAllowance = dAllowance !== 0n;
-    return { available: true, reverted: false, unexpectedBalance, unexpectedAllowance, prerequisiteMissing: false };
-  } catch {
-    return { ...UNAVAILABLE_SIMULATION };
+  const swap = { from: opts.account, to: tx.to, data: tx.data, value: tx.value };
+  const dec = opts.decoded;
+  if (!dec) {
+    // Without decoded tokens no effect can be claimed. A revert is still a fact.
+    const blocks = await simulateBlocks(source, [[swap]], opts.blockNumber);
+    return { ...UNAVAILABLE_SIMULATION, reverted: blocks ? reverted(blocks[0][0]) : false };
   }
+
+  const account = opts.account as Address;
+  const recipient = dec.recipient as Address;
+  const tokenIn = dec.tokenIn as Address;
+  const balance = (token: string, who: Address) => ({ to: token, data: encodeFunctionData({ abi: ERC20, functionName: 'balanceOf', args: [who] }) });
+  const allowance = (spender: string) => ({ to: tokenIn, data: encodeFunctionData({ abi: ERC20, functionName: 'allowance', args: [account, spender as Address] }) });
+  const reads = [
+    balance(tokenIn, account),
+    balance(dec.tokenOut, account),
+    balance(tokenIn, recipient),
+    balance(dec.tokenOut, recipient),
+    allowance(tx.to),
+  ];
+  const permit: { to: string; data: Hex } = {
+    to: PERMIT2_ADDRESS,
+    data: encodeFunctionData({ abi: PERMIT2, args: [account, tokenIn, tx.to as Address] }),
+  };
+
+  const blocks = await simulateBlocks(source, [[...reads, allowance(PERMIT2_ADDRESS), permit], [swap], reads], opts.blockNumber);
+  if (!blocks) return { ...UNAVAILABLE_SIMULATION };
+  const [preCalls, [swapCall], postCalls] = blocks;
+  const pre = preCalls.slice(0, reads.length).map((c) => words(c)?.[0]);
+
+  if (reverted(swapCall)) {
+    const toPermit2 = words(preCalls[5])?.[0];
+    const toRouter = words(preCalls[6], 3);
+    const prerequisiteMissing =
+      (pre[0] !== undefined && pre[0] < dec.amountIn) ||
+      (toPermit2 !== undefined && toPermit2 < dec.amountIn) ||
+      (toRouter !== null && (toRouter[0] < dec.amountIn || (opts.blockTimestamp !== undefined && toRouter[1] < BigInt(opts.blockTimestamp))));
+    return { ...UNAVAILABLE_SIMULATION, reverted: true, prerequisiteMissing };
+  }
+
+  const post = postCalls.map((c) => words(c)?.[0]);
+  if (swapCall.status !== '0x1' || pre.includes(undefined) || post.includes(undefined)) return { ...UNAVAILABLE_SIMULATION };
+  const change = (i: number) => post[i]! - pre[i]!;
+
+  const spent = -change(0);
+  const received = change(3);
+  const sameAccount = dec.recipient.toLowerCase() === opts.account.toLowerCase();
+  const unexpectedBalance =
+    spent <= 0n || spent > dec.amountIn || received < dec.minAmountOut ||
+    // With a separate recipient, nothing else may move. Otherwise these reads are the same two balances again.
+    (!sameAccount && (change(1) !== 0n || change(2) !== 0n));
+
+  return { available: true, reverted: false, unexpectedBalance, unexpectedAllowance: change(4) !== 0n, prerequisiteMissing: false, spent, received };
 }

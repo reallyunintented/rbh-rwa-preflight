@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { encodeFunctionData } from 'viem';
+import { encodeAbiParameters, encodeFunctionData, parseAbiParameters } from 'viem';
 import { decodeUniversalRouterV4 } from '../src/decoders/universal-router-v4';
 
 const ROUTER = '0x8876789976dEcBfCbBbe364623C63652db8C0904' as const;
@@ -14,23 +14,13 @@ describe('decoder', () => {
       tickSpacing: 60,
       hooks: '0x0000000000000000000000000000000000000000' as const,
     };
-    const abi = [{ type: 'function', name: 'x', inputs: [{ type: 'tuple', components: [
-        { type: 'tuple', name: 'poolKey', components: [
-          { type: 'address', name: 'currency0' }, { type: 'address', name: 'currency1' },
-          { type: 'uint24', name: 'fee' }, { type: 'int24', name: 'tickSpacing' }, { type: 'address', name: 'hooks' },
-        ]},
-        { type: 'bool', name: 'zeroForOne' },
-        { type: 'uint128', name: 'amountIn' },
-        { type: 'uint128', name: 'amountOutMinimum' },
-        { type: 'bytes', name: 'hookData' },
-      ]}], outputs: [] }] as const;
-    const inputBytes = encodeFunctionData({
-      abi: abi as any,
-      functionName: 'x',
-      args: [ { poolKey, zeroForOne: true, amountIn: 1000n, amountOutMinimum: 900n, hookData: '0x' } ],
-    });
-    // inputBytes is full calldata with selector; strip selector (4 bytes) to get abi-encoded params
-    const paramBytes = ('0x' + inputBytes.slice(10)) as `0x${string}`;
+    const swap = parseAbiParameters('((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) poolKey, bool zeroForOne, uint128 amountIn, uint128 amountOutMinimum, uint256 minHopPriceX36, bytes hookData) swap');
+    const pair = parseAbiParameters('address, uint256');
+    const paramBytes = encodeAbiParameters(parseAbiParameters('bytes, bytes[]'), ['0x060c0f', [
+      encodeAbiParameters(swap, [{ poolKey, zeroForOne: true, amountIn: 1000n, amountOutMinimum: 900n, minHopPriceX36: 0n, hookData: '0x' }]),
+      encodeAbiParameters(pair, [poolKey.currency0, 1000n]),
+      encodeAbiParameters(pair, [poolKey.currency1, 950n]),
+    ]]);
 
     const execAbi = [{ type: 'function', name: 'execute', inputs: [
         { type: 'bytes', name: 'commands' },
@@ -46,7 +36,7 @@ describe('decoder', () => {
     const res = decodeUniversalRouterV4({
       to: ROUTER,
       data,
-      account: '0x0000000000000000000000000000000000000003',
+      value: '0x0', account: '0x0000000000000000000000000000000000000003',
       routerAddress: ROUTER,
       routerCodehash: CODEHASH,
       supportedCodehashes: [CODEHASH],
@@ -54,8 +44,8 @@ describe('decoder', () => {
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.decoded.amountIn).toBe(1000n);
-      expect(res.decoded.minAmountOut).toBe(900n);
-      expect(res.decoded.deadline).toBe(123);
+      expect(res.decoded.minAmountOut).toBe(950n) // the stricter of the two minimums;
+      expect(res.decoded.deadline).toBe(123n);
       expect(res.decoded.poolKey.fee).toBe(3000);
     }
   });
@@ -71,7 +61,7 @@ describe('decoder', () => {
       args: [ '0x08', ['0x'], ],
     });
     const res = decodeUniversalRouterV4({
-      to: ROUTER, data, account: '0x0000000000000000000000000000000000000003',
+      to: ROUTER, data, value: '0x0', account: '0x0000000000000000000000000000000000000003',
       routerAddress: ROUTER, routerCodehash: CODEHASH, supportedCodehashes: [CODEHASH],
     });
     expect(res.ok).toBe(false);
@@ -79,7 +69,7 @@ describe('decoder', () => {
 
   it('rejects unknown codehash', () => {
     const res = decodeUniversalRouterV4({
-      to: ROUTER, data: '0x' as any, account: '0x0000000000000000000000000000000000000003',
+      to: ROUTER, data: '0x' as any, value: '0x0', account: '0x0000000000000000000000000000000000000003',
       routerAddress: ROUTER, routerCodehash: ('0x' + '22'.repeat(32)) as any, supportedCodehashes: [CODEHASH],
     });
     expect(res.ok).toBe(false);
